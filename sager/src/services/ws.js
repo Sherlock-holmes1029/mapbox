@@ -6,9 +6,8 @@ let socket;
 export function connectWS() {
   const URL = import.meta.env.VITE_WS_URL;
 
-  // ✅ allow default transports; matches server (polling)
+
   socket = io(URL, {
-    // path: "/socket.io",           // change only if your server set a custom path
     withCredentials: false,
     reconnection: true,
     reconnectionAttempts: Infinity,
@@ -27,11 +26,9 @@ export function connectWS() {
 
   socket.on("connect", () => {
     console.log("WS connected", socket.id);
-    // if server expects a subscribe event, keep it; otherwise safe to omit
-    // socket.emit("subscribe:drones");
+
   });
 
-  // ✅ your server emits "message" with FeatureCollection
   socket.on("message", (fc) => {
     try {
       if (!fc || fc.type !== "FeatureCollection" || !Array.isArray(fc.features)) return;

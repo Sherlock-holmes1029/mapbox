@@ -10,13 +10,14 @@ import { Layout } from "antd";
 const { Sider, Content } = Layout;
 
 export default function App() {
-  const init = useDrones((s) => s.init);
+  const startMock = useDrones((s) => s.startMock);
+  const stopMock  = useDrones((s) => s.stopMock);
 
- useEffect(() => {
-    useDrones.getState().init();
-    connectWS();
-    return () => disconnectWS();
-  }, []);
+  useEffect(() => {
+    // start the mock ticker on mount; stop on unmount
+    startMock();
+    return () => stopMock();
+  }, [startMock, stopMock]);
 
   return (
     <Layout className="h-screen w-screen bg-neutral-900 text-neutral-100">

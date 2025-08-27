@@ -1,111 +1,122 @@
 import { create } from "zustand";
 
-// Allowed iff the part AFTER the dash starts with "B"
-const isAllowed = (registration = "") => {
-  const s = String(registration || "").trim().toUpperCase();
-  const [, second = s] = s.split("-", 2);   // e.g. "SG-BA" -> "BA"
+
+const DRONE_COUNT = 60;
+const TICK_MS = 800;
+const MAX_TRAIL = 400;
+const CENTER = { lon: 35.93, lat: 31.95 }; // Amman
+
+
+
+export const isAllowed = (registration = "") => {
+  const raw = String(registration ?? "");
+  const s = raw.toUpperCase();
+  const dash = s.indexOf("-");
+  const second = dash >= 0 ? s.slice(dash + 1).trim() : s.trim();
   return second.startsWith("B");
 };
 
-const now = () => Date.now();
+
+const makeMockDrones = (n) => {
+  const arr = [];
+  const pool = ["BA", "BR", "BZ", "CA", "DA"];
+  for (let i = 0; i < n; i++) {
+    const lon = CENTER.lon + (Math.random() - 0.5) * 0.2;
+    const lat = CENTER.lat + (Math.random() - 0.5) * 0.2;
+    const second = pool[Math.floor(Math.random() * pool.length)];
+    arr.push({
+      id: `SG-${String(i).padStart(3, "0")}`,
+      registration: `SG-${second}`, 
+      lon,
+      lat,
+      yaw: 100 + Math.random() * 160,
+      altitude: 30 + Math.random() * 70,
+      path: [[lon, lat]],
+      firstSeen: Date.now(),
+      lastSeen: Date.now(),
+    });
+  }
+  return arr;
+};
+
+const step = (d) => {
+  const dLon = (Math.random() - 0.5) * 0.002;
+  const dLat = (Math.random() - 0.5) * 0.002;
+  const lon = d.lon + dLon;
+  const lat = d.lat + dLat;
+  const yaw = (d.yaw + (Math.random() - 0.5) * 30 + 360) % 360;
+  const altitude = Math.max(10, Math.min(120, d.altitude + (Math.random() - 0.5) * 5));
+  return {
+    ...d,
+    lon,
+    lat,
+    yaw,
+    altitude,
+    lastSeen: Date.now(),
+    path: [...d.path, [lon, lat]].slice(-MAX_TRAIL),
+  };
+};
+
 
 const useDrones = create((set, get) => ({
-  drones: new Map(),
+  drones: new Map(),  
   selectedId: null,
-  highlightedId: null,
+  _timer: null,
 
-  init: () => set({ drones: new Map(), selectedId: null, highlightedId: null }),
+  select: (id) => set({ selectedId: id }),
 
-  upsertMany: (updates) => {
-    if (!updates || updates.length === 0) return;           // ✅ no-op fast path
-    const m = new Map(get().drones);
-    const t = now();
 
-    for (const u of updates) {
-      const id = u.id ?? u._id ?? u.serial ?? u.droneId;
-      if (id == null) continue;
-
-      const prev = m.get(id);
-      const base = prev ?? {
-        id,
-        reg: u.registration,
-        firstSeen: t,
-        path: [],
-      };
-      const lon = Number(u.lon ?? u.lng);
-      const lat = Number(u.lat);
-      if (!Number.isFinite(lat) || !Number.isFinite(lon)) continue;
-
-      const point = [lon, lat];
-
-      const next = {
-        ...base,
-        reg: u.registration ?? base.reg,
-        yaw: Number(u.yaw ?? 0),
-        altitude: Number(u.altitude ?? 0),
-        lon,
-        lat,
-        lastSeen: u.ts ?? t,
-      };
-
-      if (
-        !prev ||
-        !prev.path.length ||
-        prev.path[prev.path.length - 1][0] !== lon ||
-        prev.path[prev.path.length - 1][1] !== lat
-      ) {
-        next.path = [...(prev?.path ?? []), point];
-        if (next.path.length > 2000) next.path = next.path.slice(-2000);
-      } else {
-        next.path = prev.path;
-      }
-
-      m.set(id, next);
-    }
-
-    set({ drones: m });
+  startMock: () => {
+    if (get()._timer) return;
+    const map = new Map(makeMockDrones(DRONE_COUNT).map((d) => [d.id, d]));
+    set({ drones: map });
+    const timer = setInterval(() => {
+      const m = new Map(get().drones);
+      m.forEach((d, id) => m.set(id, step(d)));
+      set({ drones: m });
+    }, TICK_MS);
+    set({ _timer: timer });
   },
 
+  stopMock: () => {
+    const t = get()._timer;
+    if (t) clearInterval(t);
+    set({ _timer: null });
+  },
+
+  // convert to GeoJSON for the map layers
   toGeoJSON: () => {
-    const features = [];
+    const points = [];
     const lines = [];
     get().drones.forEach((d) => {
-      features.push({
+      points.push({
         type: "Feature",
         id: d.id,
         properties: {
           id: d.id,
-          yaw: d.yaw || 0,
-          altitude: d.altitude || 0,
-          reg: d.reg || "",
-          allowed: isAllowed(d.reg) ? 1 : 0,
+          yaw: d.yaw,
+          altitude: d.altitude,
+          reg: d.registration,
+          allowed: isAllowed(d.registration) ? 1 : 0,
           firstSeen: d.firstSeen,
           lastSeen: d.lastSeen,
         },
-        geometry: {
-          type: "Point",
-          coordinates: [d.lon, d.lat],
-        },
+        geometry: { type: "Point", coordinates: [d.lon, d.lat] },
       });
-
-      if (d.path?.length > 1) {
+      if (d.path.length > 1) {
         lines.push({
           type: "Feature",
           id: `line-${d.id}`,
-          properties: { id: d.id, allowed: isAllowed(d.reg) ? 1 : 0 },
+          properties: { id: d.id, allowed: isAllowed(d.registration) ? 1 : 0 },
           geometry: { type: "LineString", coordinates: d.path },
         });
       }
     });
     return {
-      points: { type: "FeatureCollection", features },
+      points: { type: "FeatureCollection", features: points },
       lines: { type: "FeatureCollection", features: lines },
     };
   },
-
-  select: (id) => set({ selectedId: id }),
-  highlight: (id) => set({ highlightedId: id }),
 }));
 
-export const selectors = { isAllowed };
 export default useDrones;

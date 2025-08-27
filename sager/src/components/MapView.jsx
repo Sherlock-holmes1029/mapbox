@@ -1,117 +1,25 @@
 import { useEffect, useRef, useState } from "react";
 import mapboxgl from "mapbox-gl";
+import useDrones from "../store/drones";
 
-// ====== CONFIG ======
-const TOKEN = import.meta.env.VITE_MAPBOX_TOKEN;   // must start with "pk."
+
+const TOKEN = import.meta.env.VITE_MAPBOX_TOKEN;
 const STYLE = "mapbox://styles/mapbox/dark-v11";
-const START = { lon: 35.93, lat: 31.95, zoom: 11 }; // Amman
-const DRONE_COUNT = 60;
-const TICK_MS = 800;
-const MAX_TRAIL = 400;
-// ====================
+const START = { lon: 35.93, lat: 31.95, zoom: 11 };
+
 
 mapboxgl.accessToken = TOKEN;
 
-// Allowed iff the part AFTER the dash starts with "B"
-const isAllowed = (registration = "") => {
-  const s = String(registration || "").trim().toUpperCase();
-  const [, second = s] = s.split("-", 2);
-  return second.startsWith("B");
-};
-
-// Create initial mock drones near Amman
-function makeMockDrones(n) {
-  const arr = [];
-  for (let i = 0; i < n; i++) {
-    const lon = START.lon + (Math.random() - 0.5) * 0.2;
-    const lat = START.lat + (Math.random() - 0.5) * 0.2;
-    const second = ["BA", "BR", "BZ", "CA", "DA"][Math.floor(Math.random() * 5)];
-    const reg = `SG-${second}`; // you said SG- is always present
-    const id = `SG-${String(i).padStart(3, "0")}`;
-
-    arr.push({
-      id,
-      registration: reg,
-      lon,
-      lat,
-      yaw: 100 + Math.random() * 160,
-      altitude: 30 + Math.random() * 70,
-      path: [[lon, lat]],
-      firstSeen: Date.now(),
-      lastSeen: Date.now(),
-    });
-  }
-  return arr;
-}
-
-// Random walk step for a drone
-function step(drone) {
-  const dLon = (Math.random() - 0.5) * 0.002;
-  const dLat = (Math.random() - 0.5) * 0.002;
-
-  const lon = drone.lon + dLon;
-  const lat = drone.lat + dLat;
-  const yaw = (drone.yaw + (Math.random() - 0.5) * 30 + 360) % 360;
-  const altitude = Math.max(10, Math.min(120, drone.altitude + (Math.random() - 0.5) * 5));
-
-  return {
-    ...drone,
-    lon,
-    lat,
-    yaw,
-    altitude,
-    lastSeen: Date.now(),
-    path: [...drone.path, [lon, lat]].slice(-MAX_TRAIL),
-  };
-}
-
-// Convert array → GeoJSON collections
-function toGeoJSON(drones) {
-  const points = [];
-  const lines = [];
-  for (const d of drones) {
-    points.push({
-      type: "Feature",
-      id: d.id,
-      properties: {
-        id: d.id,
-        yaw: d.yaw,
-        altitude: d.altitude,
-        reg: d.registration,
-        allowed: isAllowed(d.registration) ? 1 : 0,
-        firstSeen: d.firstSeen,
-        lastSeen: d.lastSeen,
-      },
-      geometry: { type: "Point", coordinates: [d.lon, d.lat] },
-    });
-
-    if (d.path.length > 1) {
-      lines.push({
-        type: "Feature",
-        id: `line-${d.id}`,
-        properties: { id: d.id, allowed: isAllowed(d.registration) ? 1 : 0 },
-        geometry: { type: "LineString", coordinates: d.path },
-      });
-    }
-  }
-  return {
-    points: { type: "FeatureCollection", features: points },
-    lines: { type: "FeatureCollection", features: lines },
-  };
-}
-
-// Build ImageData (width, height, RGBA) for Mapbox GL v3
+// draw arrow as ImageData (safe for mapbox-gl v3)
 function makeArrowImageData(color) {
-  const size = 64; // crisp
+  const size = 64;
   const c = document.createElement("canvas");
   c.width = size;
   c.height = size;
   const g = c.getContext("2d");
   g.clearRect(0, 0, size, size);
-
   g.translate(size / 2, size / 2);
-  g.rotate((-90 * Math.PI) / 180); // make 0deg point east
-
+  g.rotate((-90 * Math.PI) / 180);
   g.fillStyle = color;
   g.beginPath();
   g.moveTo(size * 0.33, 0);
@@ -119,29 +27,36 @@ function makeArrowImageData(color) {
   g.lineTo(-size * 0.25, size * 0.22);
   g.closePath();
   g.fill();
-
   g.fillStyle = "rgba(255,255,255,0.9)";
   g.beginPath();
   g.arc(-size * 0.125, 0, size * 0.045, 0, Math.PI * 2);
   g.fill();
-
   const { data, width, height } = g.getImageData(0, 0, size, size);
-  return { data, width, height }; // exact shape Mapbox expects
+  return { data, width, height };
 }
 
 export default function MapView() {
   const containerRef = useRef(null);
   const mapRef = useRef(null);
   const [fatal, setFatal] = useState("");
-  const dronesRef = useRef(makeMockDrones(DRONE_COUNT));
-  const fittedRef = useRef(false);
-  const intervalRef = useRef(null);
+
+  // keep latest select() without re-running init effect
+  const selectRef = useRef(useDrones.getState().select);
+  useEffect(() => useDrones.subscribe((s) => s.select, (fn) => (selectRef.current = fn)), []);
+
+  // read only the selected id to handle fly-to
+  const selectedId = useDrones((s) => s.selectedId);
 
   useEffect(() => {
     if (!TOKEN) {
-      setFatal("Missing Mapbox token. Put VITE_MAPBOX_TOKEN=pk... in .env.local and restart.");
+      setFatal("Missing Mapbox token. Set VITE_MAPBOX_TOKEN and restart.");
       return;
     }
+
+    // init map ONCE
+    let unsubStore = null;
+    let repaintTimer = null;
+    let rafPending = false;
 
     try {
       mapRef.current = new mapboxgl.Map({
@@ -152,36 +67,55 @@ export default function MapView() {
         attributionControl: false,
       });
     } catch (e) {
-      console.error("Failed to initialize Mapbox map:", e);
-      setFatal("Failed to initialize Mapbox map. See console for details.");
+      console.error("Map init error:", e);
+      setFatal("Failed to initialize map.");
       return;
     }
 
     const map = mapRef.current;
 
-    // Error hook
+    const push = () => {
+      if (!map?.getStyle()) return;
+      const { points, lines } = useDrones.getState().toGeoJSON();
+      const pts = map.getSource("drones-points");
+      const lns = map.getSource("drones-lines");
+      if (pts) pts.setData(points);
+      if (lns) lns.setData(lines);
+    };
+
+    const schedulePush = () => {
+      if (rafPending) return;
+      rafPending = true;
+      requestAnimationFrame(() => {
+        rafPending = false;
+        push();
+      });
+    };
+
     map.on("error", (e) => {
       const err = e?.error || e;
-      const msg = String(err?.message || "");
       console.error("[map] error:", err);
-      if (msg.includes("Not Authorized") || msg.includes("Unauthorized") || err?.status === 401) {
-        setFatal("Not Authorized – invalid or URL-restricted Mapbox token.");
-      }
-      if (msg.includes("Failed to fetch")) {
-        setFatal("Request blocked or failed to fetch. Try another browser or disable Shields/ad-blockers for localhost.");
+      if (String(err?.message || "").includes("Unauthorized")) {
+        setFatal("Not Authorized – invalid/restricted Mapbox token.");
       }
     });
 
     map.on("load", () => {
-      // Register arrow icons (ImageData to avoid size issues)
+      // icons
       map.addImage("drone-green", makeArrowImageData("#22c55e"));
       map.addImage("drone-red", makeArrowImageData("#ef4444"));
 
-      // Sources
-      map.addSource("drones-points", { type: "geojson", data: { type: "FeatureCollection", features: [] } });
-      map.addSource("drones-lines",  { type: "geojson", data: { type: "FeatureCollection", features: [] } });
+      // sources
+      map.addSource("drones-points", {
+        type: "geojson",
+        data: { type: "FeatureCollection", features: [] },
+      });
+      map.addSource("drones-lines", {
+        type: "geojson",
+        data: { type: "FeatureCollection", features: [] },
+      });
 
-      // Trails
+      // trails
       map.addLayer({
         id: "drone-trails",
         type: "line",
@@ -194,7 +128,7 @@ export default function MapView() {
         },
       });
 
-      // Drone arrows layer
+      // drone symbols
       map.addLayer({
         id: "drone-points",
         type: "symbol",
@@ -208,8 +142,12 @@ export default function MapView() {
         },
       });
 
-      // Hover popup
-      const popup = new mapboxgl.Popup({ closeButton: false, closeOnClick: false, offset: 12 });
+      // hover popup
+      const popup = new mapboxgl.Popup({
+        closeButton: false,
+        closeOnClick: false,
+        offset: 12,
+      });
       map.on("mousemove", "drone-points", (e) => {
         map.getCanvas().style.cursor = "pointer";
         const f = e.features?.[0];
@@ -217,49 +155,80 @@ export default function MapView() {
         const { altitude, firstSeen } = f.properties;
         const pos = f.geometry.coordinates;
         const secs = Math.max(0, ((Date.now() - Number(firstSeen)) / 1000) | 0);
-        const h = (secs / 3600) | 0, m = ((secs % 3600) / 60) | 0, s = secs % 60;
-        popup.setLngLat(pos).setHTML(
-          `<div style="font:12px/1.2 Inter,system-ui,sans-serif">
-            <div style="font-weight:600;margin-bottom:4px">Flight</div>
-            <div>Altitude: ${Number(altitude).toFixed(1)} m</div>
-            <div>Time: ${String(h).padStart(2,"0")}:${String(m).padStart(2,"0")}:${String(s).padStart(2,"0")}</div>
-          </div>`
-        ).addTo(map);
+        const h = (secs / 3600) | 0;
+        const m = ((secs % 3600) / 60) | 0;
+        const s = secs % 60;
+        popup
+          .setLngLat(pos)
+          .setHTML(
+            `<div style="font:12px/1.2 Inter,system-ui,sans-serif">
+              <div style="font-weight:600;margin-bottom:4px">Flight</div>
+              <div>Altitude: ${Number(altitude).toFixed(1)} m</div>
+              <div>Time: ${String(h).padStart(2,"0")}:${String(m).padStart(2,"0")}:${String(s).padStart(2,"0")}</div>
+            </div>`
+          )
+          .addTo(map);
       });
-      map.on("mouseleave", "drone-points", () => { map.getCanvas().style.cursor = ""; popup.remove(); });
+      map.on("mouseleave", "drone-points", () => {
+        map.getCanvas().style.cursor = "";
+        popup.remove();
+      });
 
-      // Function to push data to sources
-      const push = () => {
-        const { points, lines } = toGeoJSON(dronesRef.current);
-        const pts = map.getSource("drones-points");
-        const lns = map.getSource("drones-lines");
-        if (pts) pts.setData(points);
-        if (lns) lns.setData(lines);
+      // map click → select in store (highlights in sidebar)
+      map.on("click", "drone-points", (e) => {
+        const f = e.features?.[0];
+        if (!f) return;
+        const id = f.properties.id;
+        selectRef.current(id);
+        map.easeTo({
+          center: f.geometry.coordinates,
+          zoom: Math.max(map.getZoom(), 13),
+          duration: 800,
+        });
+      });
 
-        // Fit once to all drones
-        if (!fittedRef.current && points.features.length) {
-          const bounds = new mapboxgl.LngLatBounds();
-          points.features.forEach((f) => bounds.extend(f.geometry.coordinates));
-          map.fitBounds(bounds, { padding: 80, duration: 600, maxZoom: 14 });
-          fittedRef.current = true;
+  
+      unsubStore = useDrones.subscribe((s) => s.drones, schedulePush);
+      push(); 
+
+      // backup repaint every 1s (covers HMR edge cases)
+      repaintTimer = setInterval(push, 1000);
+
+      // fit to drones once data is present
+      map.once("idle", () => {
+        const { points } = useDrones.getState().toGeoJSON();
+        if (points.features.length) {
+          const b = new mapboxgl.LngLatBounds();
+          points.features.forEach((f) => b.extend(f.geometry.coordinates));
+          map.fitBounds(b, { padding: 80, duration: 600, maxZoom: 14 });
         }
-      };
-
-      // Initial paint
-      push();
-
-      // Movement loop
-      intervalRef.current = setInterval(() => {
-        dronesRef.current = dronesRef.current.map(step);
-        push();
-      }, TICK_MS);
+      });
     });
 
     return () => {
-      try { clearInterval(intervalRef.current); } catch {}
-      try { map.remove(); } catch {}
+      try {
+        if (unsubStore) unsubStore();
+        if (repaintTimer) clearInterval(repaintTimer);
+      } catch {}
+      try {
+        map.remove();
+      } catch {}
     };
-  }, []);
+  }, []); // <- init once
+
+  // sidebar click → fly to that drone
+  useEffect(() => {
+    if (!selectedId || !mapRef.current) return;
+    const { points } = useDrones.getState().toGeoJSON();
+    const f = points.features.find((x) => x.properties.id === selectedId);
+    if (f) {
+      mapRef.current.easeTo({
+        center: f.geometry.coordinates,
+        zoom: Math.max(mapRef.current.getZoom(), 13),
+        duration: 800,
+      });
+    }
+  }, [selectedId]);
 
   if (fatal) {
     return (
@@ -272,6 +241,5 @@ export default function MapView() {
     );
   }
 
-  // Container must fill the page (ensure html, body, #root are height:100% in index.css)
   return <div ref={containerRef} style={{ position: "absolute", inset: 0 }} />;
 }
